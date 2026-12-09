@@ -9,7 +9,7 @@ import {
   estadisticasFlashcards, agruparEstadisticas, DIAS_MADURA,
   mezclarTemas, temaDeTarjeta, planHastaObjetivo, DIAS_PARA_CONSOLIDAR, textoIntervalo,
   retencionGlobal, retencionPorSemana, retencionPorIntervalo, RETENCION_OBJETIVO,
-  MAX_EDAD_TIRADA_MS, reconstruirTirada, marcadorTirada, agruparAciertos,
+  MAX_EDAD_TIRADA_MS, reconstruirTirada, tiradaMasReciente, marcadorTirada, agruparAciertos,
   cursosDeRuleta, elegirPreguntaRuleta, reconstruirRuleta,
   calcularSM2, MAX_INTERVALO, dentroDelHorizonte, ordenarPorPrioridad, colaDeRepaso, barajarEnBloques, reinsertarEnSesion,
   mensajeDeEscritura, copiasParaMazo, copiaDeTarjeta,
@@ -237,6 +237,53 @@ function guardarTirada(nombre, datos) {
 
 function borrarTirada(nombre) {
   try { localStorage.removeItem(claveTirada(nombre)); } catch {}
+}
+
+// La misma tirada, copiada también en el servidor (`supabase-tiradas-guardadas.sql`,
+// una fila por usuario). Sin esto vivía solo en el navegador: si el aparato
+// vaciaba su almacenamiento, o abrías la app desde otro sitio (Safari frente
+// al icono de la pantalla de inicio, otro dispositivo), la tirada no existía y
+// se perdían las preguntas contestadas de un examen largo. Todo es "a mejor
+// esfuerzo" y NUNCA lanza ni avisa: el navegador sigue siendo la copia
+// inmediata, y si la tabla no existe (migración sin ejecutar) o no hay red, la
+// app se comporta exactamente como antes. Cada subida lleva la tirada entera,
+// así que repetirla o perder alguna no descuadra nada.
+const TABLA_TIRADAS = "tiradas_guardadas";
+const ESPERA_TIRADA_SERVIDOR_MS = 10000;
+const RETARDO_SUBIDA_TIRADA_MS = 1200;
+
+async function leerTiradaServidor() {
+  try {
+    const { data, error } = await conTiempoLimite(
+      supabase.from(TABLA_TIRADAS).select("datos").limit(1),
+      ESPERA_TIRADA_SERVIDOR_MS, "tardando"
+    );
+    if (error || !Array.isArray(data) || !data[0]) return null;
+    const d = data[0].datos;
+    return d && Array.isArray(d.poolIds) && d.poolIds.length > 0 ? d : null;
+  } catch {
+    return null;
+  }
+}
+
+async function guardarTiradaServidor(nombre, datos) {
+  try {
+    await conTiempoLimite(
+      supabase.from(TABLA_TIRADAS).upsert({ name: nombre, datos, actualizado_en: new Date().toISOString() }, { onConflict: "user_id" }),
+      ESPERA_TIRADA_SERVIDOR_MS, "tardando"
+    );
+  } catch {}
+}
+
+async function borrarTiradaServidor() {
+  try {
+    // RLS limita el borrado a la fila del propio usuario; PostgREST exige
+    // algún filtro, y este es el más ancho posible.
+    await conTiempoLimite(
+      supabase.from(TABLA_TIRADAS).delete().not("user_id", "is", null),
+      ESPERA_TIRADA_SERVIDOR_MS, "tardando"
+    );
+  } catch {}
 }
 
 // El giro del día se guarda aquí, no solo en el estado de React: la ruleta
@@ -2951,6 +2998,49 @@ function Simulacros({ questions, user, onStreakAnswer, onProgresoDiario, onFallo
     [tiradaGuardada, questions]
   );
 
+  // Subida al servidor: se agrupa (varias respuestas seguidas son una sola
+  // subida) y se fuerza al esconderse la página, que es cuando un móvil la
+  // suspende y se podría quedar sin enviar.
+  const subidaTiradaRef = useRef(null);
+  const ultimaTiradaRef = useRef(null);
+
+  // Al abrir: si el servidor tiene una copia más reciente que la del
+  // navegador (otro dispositivo, o el navegador la perdió) se usa esa; y si la
+  // del navegador es más reciente, se sube.
+  useEffect(() => {
+    let vivo = true;
+    leerTiradaServidor().then((remota) => {
+      if (!vivo) return;
+      const local = leerTiradaGuardada(user.name);
+      if (!remota) { if (local) guardarTiradaServidor(user.name, local); return; }
+      const mejor = tiradaMasReciente(local, remota);
+      if (mejor === remota && remota !== local) {
+        if (Date.now() - (remota.guardadoEn || 0) > MAX_EDAD_TIRADA_MS) return;
+        guardarTirada(user.name, remota);
+        setTiradaGuardada((actual) => tiradaMasReciente(actual, remota));
+      } else if (local && local !== remota) {
+        guardarTiradaServidor(user.name, local);
+      }
+    });
+    return () => { vivo = false; };
+  }, [user.name]);
+
+  useEffect(() => {
+    const subirYa = () => {
+      if (!ultimaTiradaRef.current) return;
+      clearTimeout(subidaTiradaRef.current); subidaTiradaRef.current = null;
+      const datos = ultimaTiradaRef.current; ultimaTiradaRef.current = null;
+      guardarTiradaServidor(user.name, datos);
+    };
+    const alEsconder = () => { if (document.visibilityState === "hidden") subirYa(); };
+    document.addEventListener("visibilitychange", alEsconder);
+    window.addEventListener("pagehide", subirYa);
+    return () => {
+      document.removeEventListener("visibilitychange", alEsconder);
+      window.removeEventListener("pagehide", subirYa);
+    };
+  }, [user.name]);
+
   const continuarTirada = () => {
     if (!tiradaLista) return;
     setPool(tiradaLista.pool); setPoolOriginal(tiradaLista.poolOriginal);
@@ -2966,7 +3056,12 @@ function Simulacros({ questions, user, onStreakAnswer, onProgresoDiario, onFallo
   };
 
   const descartarTirada = () => {
+    // Un toque de más aquí tiraba un examen de 150 preguntas: se pregunta.
+    const n = tiradaLista ? tiradaLista.answers.length : 0;
+    if (n > 0 && typeof window !== "undefined" && !window.confirm(`¿Descartar esta autoevaluación? Llevas ${n} preguntas contestadas y no se podrá recuperar.`)) return;
+    clearTimeout(subidaTiradaRef.current); subidaTiradaRef.current = null; ultimaTiradaRef.current = null;
     borrarTirada(user.name);
+    borrarTiradaServidor();
     setTiradaGuardada(null);
   };
 
@@ -2989,7 +3084,7 @@ function Simulacros({ questions, user, onStreakAnswer, onProgresoDiario, onFallo
     if (state !== "running" || pool.length === 0) return;
     const poolIds = pool.map((q) => q.id);
     const mismos = poolOriginal.length === pool.length && poolOriginal.every((q, i) => q.id === poolIds[i]);
-    guardarTirada(user.name, {
+    const datosTirada = {
       guardadoEn: Date.now(),
       poolIds,
       poolOriginalIds: mismos ? null : poolOriginal.map((q) => q.id),
@@ -2998,13 +3093,23 @@ function Simulacros({ questions, user, onStreakAnswer, onProgresoDiario, onFallo
       primerIntento,
       answers: answers.map((a) => ({ qId: a.qId, selected: a.selected, correct: a.correct })),
       resultados: Object.values(resultados).map((a) => ({ qId: a.qId, selected: a.selected, correct: a.correct })),
-    });
+    };
+    guardarTirada(user.name, datosTirada);
+    ultimaTiradaRef.current = datosTirada;
+    clearTimeout(subidaTiradaRef.current);
+    subidaTiradaRef.current = setTimeout(() => {
+      subidaTiradaRef.current = null; ultimaTiradaRef.current = null;
+      guardarTiradaServidor(user.name, datosTirada);
+    }, RETARDO_SUBIDA_TIRADA_MS);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state, idx, ronda, answers, resultados, selected, revealed, rachaViva, pool, poolOriginal]);
 
   // Al terminar ya no hay nada que retomar.
   useEffect(() => {
-    if (state === "done") { borrarTirada(user.name); setTiradaGuardada(null); }
+    if (state === "done") {
+      clearTimeout(subidaTiradaRef.current); subidaTiradaRef.current = null; ultimaTiradaRef.current = null;
+      borrarTirada(user.name); borrarTiradaServidor(); setTiradaGuardada(null);
+    }
   }, [state, user.name]);
 
   const start = () => {
@@ -3179,6 +3284,13 @@ function Simulacros({ questions, user, onStreakAnswer, onProgresoDiario, onFallo
               <div style={{ fontFamily: D, fontWeight: 800, fontSize: 24, lineHeight: 1, letterSpacing: "-0.02em", textTransform: "uppercase", color: "var(--negro)", margin: "8px 0 12px" }}>
                 {titulo}
               </div>
+              {tiradaLista.descartadas > 0 && (
+                <div style={{ fontSize: 12.5, color: "var(--humo)", margin: "-4px 0 12px" }}>
+                  {tiradaLista.descartadas === 1
+                    ? "1 pregunta de este examen ya no está en el banco y se ha quitado."
+                    : `${tiradaLista.descartadas} preguntas de este examen ya no están en el banco y se han quitado.`}
+                </div>
+              )}
               {!tiradaLista.relampago && (
                 <div style={{ height: 3, borderRadius: 3, background: "var(--linea)", overflow: "hidden", marginBottom: 14 }}>
                   <div style={{ height: "100%", width: `${Math.round((hechas / Math.max(total, 1)) * 100)}%`, background: "var(--negro)" }} />
