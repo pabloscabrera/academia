@@ -336,10 +336,10 @@ function guardarTiradaServidor(nombre, datos) {
 }
 
 function borrarTiradaServidor(nombre, idTirada) {
-  limpiarTiradaSubida(nombre);
   if (tablaTiradasAusente) return Promise.resolve();   // no hay nada que borrar ni que reintentar
   marcarTiradaBorrada(nombre, idTirada);
   return enOrdenTirada(async () => {
+    limpiarTiradaSubida(nombre);   // aquí y no antes: una subida en cola que acabe de salir bien lo volvería a poner
     try {
       // RLS limita el borrado a la fila del propio usuario; PostgREST exige
       // algún filtro, y este es el más ancho posible.
@@ -347,8 +347,11 @@ function borrarTiradaServidor(nombre, idTirada) {
         supabase.from(TABLA_TIRADAS).delete().not("user_id", "is", null),
         ESPERA_TIRADA_SERVIDOR_MS, "tardando"
       );
-      if (!error || faltaTablaTiradas(error)) limpiarTiradaBorrada(nombre);
-      if (faltaTablaTiradas(error)) tablaTiradasAusente = true;
+      // La lápida NO se quita aquí aunque el borrado salga bien: una subida que
+      // se pasó del plazo puede aterrizar DESPUÉS y recrear la fila. Se quita
+      // al abrir, cuando una lectura confirma que ya no hay nada (o que lo que
+      // hay es otra tirada).
+      if (faltaTablaTiradas(error)) { tablaTiradasAusente = true; limpiarTiradaBorrada(nombre); }
     } catch {}
   });
 }
@@ -3102,6 +3105,7 @@ function Simulacros({ questions, user, onStreakAnswer, onProgresoDiario, onFallo
         limpiarTiradaBorrada(user.name);   // es otra, posterior y buena
       }
       const local = leerTiradaGuardada(user.name);
+      if (!remota) limpiarTiradaBorrada(user.name);   // confirmado: ya no queda nada que vigilar
       if (!remota) {
         // Confirmado: no hay copia en el servidor. Si este aparato ya la había
         // subido, lo más probable es que se terminó o descartó en otro: NO se
@@ -3116,7 +3120,7 @@ function Simulacros({ questions, user, onStreakAnswer, onProgresoDiario, onFallo
       }
       if (Date.now() - (remota.guardadoEn || 0) > MAX_EDAD_TIRADA_MS) {
         borrarTiradaServidor(user.name, remota.tiradaId);   // caducada: no se queda ahí para siempre
-        if (local) guardarTiradaServidor(user.name, local);
+        if (local && local.tiradaId !== remota.tiradaId && Date.now() - (local.guardadoEn || 0) <= MAX_EDAD_TIRADA_MS) guardarTiradaServidor(user.name, local);
         return;
       }
       const mejor = tiradaMasReciente(local, remota);

@@ -253,7 +253,7 @@ export function reconstruirTirada(guardada, questions, ahora = Date.now()) {
   const resultados = {};
   (guardada.resultados || []).forEach((a) => {
     const pregunta = porId.get(a.qId);
-    if (pregunta && a.qId !== enCursoId) resultados[a.qId] = { ...a, pregunta };
+    if (pregunta) resultados[a.qId] = { ...a, pregunta };   // el PRIMER intento se conserva aunque se vuelva a contestar
   });
   const poolFinal = poolOriginal.length ? poolOriginal : pool;
   // La nota de la primera vuelta se calculó con las preguntas de entonces: si
