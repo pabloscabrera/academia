@@ -4,7 +4,7 @@ import {
   esExamen, esBancoComoExamen, cursosDelDesplegable, esTemaReal, temasDisponibles, filtrarPreguntas, indicePorId,
   etiquetaOrigen, accionDeTecla, TECLAS_OPCION,
   calificacionDeTecla, TECLAS_CALIFICACION, MS_PULSACION,
-  reconstruirTirada, agruparAciertos, calcularSM2, ordenarPorPrioridad,
+  reconstruirTirada, tiradaMasReciente, agruparAciertos, calcularSM2, ordenarPorPrioridad,
   parsearEtiquetas, lunesDeLaSemana, aplicarFiltroPedido,
   conTiempoLimite, conBandera, mensajeDeCarga, mensajeDeEspera, marcadorTirada, textoIntervalo, MAX_INTERVALO, dentroDelHorizonte,
   cursosDeRuleta, elegirPreguntaRuleta, reconstruirRuleta,
@@ -380,15 +380,90 @@ test("se retoma en la pregunta correcta y con las respuestas ya dadas", () => {
   assert.equal(r.poolOriginal.length, 4, "sin poolOriginalIds se cae de vuelta en poolIds");
 });
 
-test("si una pregunta del pool ya no existe, se descarta la tirada entera", () => {
-  assert.equal(reconstruirTirada(guardada, preguntas.filter((q) => q.id !== "c")), null);
+test("si una pregunta del pool ya no existe, se conserva el resto y se dice cuántas faltan", () => {
+  // Antes se descartaba la tirada entera por UNA pregunta: 150 contestadas a la basura.
+  const sinA = reconstruirTirada(guardada, preguntas.filter((q) => q.id !== "a"));
+  assert.ok(sinA, "la tirada sobrevive");
+  assert.equal(sinA.descartadas, 1);
+  assert.deepEqual(sinA.pool.map((q) => q.id), ["b", "c", "d"]);
+  assert.equal(sinA.idx, 1, "iba por la c, que ahora ocupa el segundo sitio");
+  assert.equal(sinA.pool[sinA.idx].id, "c", "sigue en LA MISMA pregunta, no en otra");
+  assert.deepEqual(sinA.answers.map((a) => a.qId), ["b"], "solo se pierde la respuesta de la que ya no existe");
 });
 
-test("una tirada de hace más de una semana no se ofrece", () => {
-  const vieja = { ...guardada, guardadoEn: Date.now() - 8 * 24 * 60 * 60 * 1000 };
-  assert.equal(reconstruirTirada(vieja, preguntas), null);
-  const anteayer = { ...guardada, guardadoEn: Date.now() - 2 * 24 * 60 * 60 * 1000 };
-  assert.ok(reconstruirTirada(anteayer, preguntas));
+test("si desaparece una de las que vienen DESPUÉS, el índice no se mueve", () => {
+  const r = reconstruirTirada(guardada, preguntas.filter((q) => q.id !== "d"));
+  assert.equal(r.idx, 2);
+  assert.equal(r.pool[r.idx].id, "c");
+  assert.equal(r.descartadas, 1);
+});
+
+test("si desaparece justo la pregunta en curso, pasa a la siguiente y no arrastra lo elegido", () => {
+  const r = reconstruirTirada({ ...guardada, selected: 1, revealed: true }, preguntas.filter((q) => q.id !== "c"));
+  assert.equal(r.pool[r.idx].id, "d");
+  assert.equal(r.selected, null, "lo marcado era de otra pregunta");
+  assert.equal(r.revealed, false);
+});
+
+test("si desaparece la última y ibas en ella, no se sale del pool ni se contesta dos veces la anterior", () => {
+  const g = { ...guardada, idx: 3, answers: [{ qId: "a", selected: 1, correct: true }, { qId: "b", selected: 1, correct: true }, { qId: "c", selected: 1, correct: true }] };
+  const r = reconstruirTirada(g, preguntas.filter((q) => q.id !== "d"));
+  assert.ok(r.idx >= 0 && r.idx < r.pool.length);
+  const enCurso = r.pool[r.idx].id;
+  assert.equal(enCurso, "c", "queda en la última que sobrevive");
+  assert.ok(!r.answers.some((a) => a.qId === enCurso), "su respuesta vieja se quita: si no, saldría dos veces en answers al volver a contestarla");
+  assert.equal(new Set(r.answers.map((a) => a.qId)).size, r.answers.length, "ninguna respuesta repetida");
+});
+
+test("solo si desaparece TODO el pool no hay nada que retomar", () => {
+  assert.equal(reconstruirTirada(guardada, [{ id: "z", pregunta: "otra" }]), null);
+});
+
+test("sin faltas, no hay nada descartado", () => {
+  assert.equal(reconstruirTirada(guardada, preguntas).descartadas, 0);
+});
+
+test("una tirada aguanta cuatro días y una semana; solo caduca pasados tres meses", () => {
+  const dia = 24 * 60 * 60 * 1000;
+  assert.ok(reconstruirTirada({ ...guardada, guardadoEn: Date.now() - 4 * dia }, preguntas), "4 días: el caso que se pidió");
+  assert.ok(reconstruirTirada({ ...guardada, guardadoEn: Date.now() - 8 * dia }, preguntas), "8 días ya no caduca");
+  assert.equal(reconstruirTirada({ ...guardada, guardadoEn: Date.now() - 100 * dia }, preguntas), null, "pero no es para siempre");
+});
+
+test("la nota de la primera vuelta se recalcula cuando desaparece una pregunta (nunca pasa del 100 %)", () => {
+  // Segunda vuelta en marcha: la primera ya cerró con 3 de 4. Se borra una de
+  // las acertadas; sin recalcular, 3 aciertos contra un total de 3 = bien,
+  // pero borrando una FALLADA daría 3 contra 3 también cuando eran 3 de 3.
+  const g = {
+    guardadoEn: Date.now(), poolIds: ["d"], poolOriginalIds: ["a", "b", "c", "d"], idx: 0, ronda: 2,
+    primerIntento: { correctCount: 3, total: 4 }, answers: [],
+    resultados: [
+      { qId: "a", selected: 1, correct: true }, { qId: "b", selected: 1, correct: true },
+      { qId: "c", selected: 1, correct: true }, { qId: "d", selected: 0, correct: false },
+    ],
+  };
+  const sinA = reconstruirTirada(g, preguntas.filter((q) => q.id !== "a"));
+  assert.equal(sinA.primerIntento.total, 3);
+  assert.equal(sinA.primerIntento.correctCount, 2, "se quita un acierto, no se queda en 3");
+  const sinD = reconstruirTirada({ ...g, poolIds: ["a", "b", "c", "d"] }, preguntas.filter((q) => q.id !== "d"));
+  assert.equal(sinD.primerIntento.total, 3);
+  assert.equal(sinD.primerIntento.correctCount, 3, "quitar la fallada deja 3 de 3");
+  assert.ok(sinD.primerIntento.correctCount <= sinD.primerIntento.total);
+});
+
+test("sin preguntas borradas la nota de la primera vuelta no se toca", () => {
+  const g = { ...guardada, primerIntento: { correctCount: 2, total: 4 } };
+  assert.deepEqual(reconstruirTirada(g, preguntas).primerIntento, { correctCount: 2, total: 4 });
+});
+
+test("de las dos copias (navegador y servidor) manda la guardada más tarde", () => {
+  const vieja = { guardadoEn: 100, idx: 1 }, nueva = { guardadoEn: 200, idx: 5 };
+  assert.equal(tiradaMasReciente(vieja, nueva), nueva);
+  assert.equal(tiradaMasReciente(nueva, vieja), nueva);
+  assert.equal(tiradaMasReciente(null, vieja), vieja);
+  assert.equal(tiradaMasReciente(vieja, null), vieja);
+  assert.equal(tiradaMasReciente(null, null), null);
+  assert.equal(tiradaMasReciente(vieja, { ...vieja }), vieja, "empate: no se cambia de copia sin motivo");
 });
 
 test("con el banco aún cargando no se decide nada", () => {

@@ -215,28 +215,69 @@ export function calificacionDeTecla(tecla, { revelada, numBotones }) {
 
 // ---------- Retomar una autoevaluación a medias ----------
 
-export const MAX_EDAD_TIRADA_MS = 7 * 24 * 60 * 60 * 1000;
+// Cuánto tiempo se guarda una tirada a medias. Antes eran 7 días y un examen
+// largo hecho a ratos (un cuaderno de PIR son más de 200 preguntas) se podía
+// pasar de plazo; ahora son tres meses, que es "no caduca" para quien está
+// preparando una oposición. Existe un tope para que una tirada olvidada no
+// se quede para siempre.
+export const MAX_EDAD_TIRADA_MS = 90 * 24 * 60 * 60 * 1000;
 
-// Todo o nada: si falta una sola pregunta del pool, o el índice guardado no
-// cae dentro, se descarta. Rellenar huecos descuadraría los índices contra
-// las respuestas ya dadas.
+// Se conserva lo que se pueda. Antes era todo o nada: si faltaba UNA sola
+// pregunta del banco (borrada o sustituida mientras tanto) se descartaba la
+// tirada entera y con ella 150 preguntas contestadas. Ahora se quitan solo las
+// que ya no existen y el resto sigue: el índice se recoloca contando cuántas
+// de las que sobreviven iban por delante, y las respuestas ya dadas se
+// buscan por id, así que no se descuadran. `descartadas` dice cuántas faltan
+// para poder avisar.
 export function reconstruirTirada(guardada, questions, ahora = Date.now()) {
   if (!guardada || !Array.isArray(guardada.poolIds) || questions.length === 0) return null;
   if (ahora - (guardada.guardadoEn || 0) > MAX_EDAD_TIRADA_MS) return null;
   const porId = new Map(questions.map((q) => [q.id, q]));
-  const pool = guardada.poolIds.map((id) => porId.get(id));
-  if (pool.length === 0 || pool.some((q) => !q)) return null;
-  const poolOriginal = (guardada.poolOriginalIds || guardada.poolIds).map((id) => porId.get(id));
-  if (poolOriginal.some((q) => !q)) return null;
-  if (!(guardada.idx >= 0 && guardada.idx < pool.length)) return null;
-  const answers = (guardada.answers || []).map((a) => ({ ...a, pregunta: porId.get(a.qId) }));
-  if (answers.some((a) => !a.pregunta)) return null;
+  const hay = (id) => porId.has(id);
+  const idsPool = guardada.poolIds;
+  if (!(guardada.idx >= 0 && guardada.idx < idsPool.length)) return null;
+  const pool = idsPool.filter(hay).map((id) => porId.get(id));
+  if (pool.length === 0) return null;
+  const idsOriginal = guardada.poolOriginalIds || idsPool;
+  const poolOriginal = idsOriginal.filter(hay).map((id) => porId.get(id));
+  const enCursoExiste = hay(idsPool[guardada.idx]);
+  const delante = idsPool.slice(0, guardada.idx).filter(hay).length;
+  const idx = Math.min(delante, pool.length - 1);
+  // Si la pregunta en curso y todas las que venían detrás ya no existen, no
+  // queda nada por delante y `idx` se queda en la última que sobrevive, que
+  // YA está contestada: se le quita su respuesta para que se pueda volver a
+  // contestar, y no salga dos veces en `answers` (inflando la nota).
+  const sinNadaPorDelante = !enCursoExiste && delante >= pool.length;
+  const enCursoId = sinNadaPorDelante ? pool[idx].id : null;
+  const answers = (guardada.answers || []).filter((a) => hay(a.qId) && a.qId !== enCursoId).map((a) => ({ ...a, pregunta: porId.get(a.qId) }));
   const resultados = {};
   (guardada.resultados || []).forEach((a) => {
     const pregunta = porId.get(a.qId);
-    if (pregunta) resultados[a.qId] = { ...a, pregunta };
+    if (pregunta) resultados[a.qId] = { ...a, pregunta };   // el PRIMER intento se conserva aunque se vuelva a contestar
   });
-  return { ...guardada, pool, poolOriginal, answers, resultados };
+  const poolFinal = poolOriginal.length ? poolOriginal : pool;
+  // La nota de la primera vuelta se calculó con las preguntas de entonces: si
+  // alguna ya no existe habría que quitarla también de ahí, o el total (que se
+  // lee de poolOriginal) y los aciertos hablarían de exámenes distintos —
+  // incluso pasando del 100 %—. `resultados` guarda el PRIMER intento de cada
+  // pregunta, así que se vuelve a contar desde ahí. El relámpago no llega a
+  // esto: su nota se escribe al terminar y ya no se retoma.
+  let primerIntento = guardada.primerIntento;
+  if (primerIntento && !guardada.relampago && idsOriginal.length !== poolOriginal.length) {
+    primerIntento = { ...primerIntento, correctCount: Object.values(resultados).filter((r) => r.correct).length, total: poolFinal.length };
+  }
+  const base = { ...guardada, pool, poolOriginal: poolFinal, idx, answers, resultados, primerIntento, descartadas: idsOriginal.length - poolOriginal.length };
+  // Si la pregunta en curso es una de las que ya no existen, lo elegido en
+  // ella no vale para la que ocupa ahora su sitio.
+  return enCursoExiste ? base : { ...base, selected: null, revealed: false };
+}
+
+// De dos copias de la misma tirada (la del navegador y la del servidor) se
+// queda la guardada más tarde. Cualquiera puede ser `null`.
+export function tiradaMasReciente(a, b) {
+  if (!a) return b || null;
+  if (!b) return a;
+  return (b.guardadoEn || 0) > (a.guardadoEn || 0) ? b : a;
 }
 
 // Aciertos y fallos para el marcador de la cabecera de una tirada, para ir

@@ -9,7 +9,7 @@ import {
   estadisticasFlashcards, agruparEstadisticas, DIAS_MADURA,
   mezclarTemas, temaDeTarjeta, planHastaObjetivo, DIAS_PARA_CONSOLIDAR, textoIntervalo,
   retencionGlobal, retencionPorSemana, retencionPorIntervalo, RETENCION_OBJETIVO,
-  MAX_EDAD_TIRADA_MS, reconstruirTirada, marcadorTirada, agruparAciertos,
+  MAX_EDAD_TIRADA_MS, reconstruirTirada, tiradaMasReciente, marcadorTirada, agruparAciertos,
   cursosDeRuleta, elegirPreguntaRuleta, reconstruirRuleta,
   calcularSM2, MAX_INTERVALO, dentroDelHorizonte, ordenarPorPrioridad, colaDeRepaso, barajarEnBloques, reinsertarEnSesion,
   mensajeDeEscritura, copiasParaMazo, copiaDeTarjeta,
@@ -237,6 +237,123 @@ function guardarTirada(nombre, datos) {
 
 function borrarTirada(nombre) {
   try { localStorage.removeItem(claveTirada(nombre)); } catch {}
+}
+
+// La misma tirada, copiada también en el servidor (`supabase-tiradas-guardadas.sql`,
+// una fila por usuario). Sin esto vivía solo en el navegador: si el aparato
+// vaciaba su almacenamiento, o abrías la app desde otro sitio (Safari frente
+// al icono de la pantalla de inicio, otro dispositivo), la tirada no existía y
+// se perdían las preguntas contestadas de un examen largo. Todo es "a mejor
+// esfuerzo" y NUNCA lanza ni avisa: el navegador sigue siendo la copia
+// inmediata, y si la tabla no existe (migración sin ejecutar) o no hay red, la
+// app se comporta exactamente como antes. Cada subida lleva la tirada entera,
+// así que repetirla o perder alguna no descuadra nada.
+const TABLA_TIRADAS = "tiradas_guardadas";
+const ESPERA_TIRADA_SERVIDOR_MS = 10000;
+const RETARDO_SUBIDA_TIRADA_MS = 1200;
+
+// Las operaciones con el servidor van EN FILA, una tras otra. Son peticiones
+// independientes y sin esto no hay orden garantizado: una subida lenta que
+// saliera justo antes del borrado de un examen terminado podía llegar DESPUÉS
+// y resucitarlo en el servidor.
+// Si la tabla no existe (migración sin ejecutar) no se vuelve a llamar en esta
+// carga: cada visita costaría una lectura y una subida condenadas a fallar.
+let tablaTiradasAusente = false;
+const faltaTablaTiradas = (e) => !!e && (e.code === "42P01" || e.code === "PGRST205");
+
+let colaServidorTirada = Promise.resolve();
+const enOrdenTirada = (tarea) => {
+  const p = colaServidorTirada.then(tarea, tarea);
+  colaServidorTirada = p.catch(() => {});
+  return p;
+};
+
+// Si el borrado no llega al servidor (sin red, plazo agotado), la copia de
+// allí volvería a ofrecerse mañana como una tirada a medias. Se apunta aquí
+// cuándo se terminó o se descartó, y al abrir se reintenta el borrado y se
+// ignora lo que el servidor tenga de antes de esa fecha.
+const claveBorrada = (nombre) => `pir-tirada-borrada-${nombre}`;
+// La lápida guarda QUÉ tirada se borró (su `tiradaId`) además de cuándo. Comparar
+// solo fechas mezclaba el reloj de este aparato con el de otro, y con la hora
+// atrasada una tirada buena de otro aparato se tomaba por la descartada.
+function marcarTiradaBorrada(nombre, id) {
+  try { localStorage.setItem(claveBorrada(nombre), JSON.stringify({ id: id || null, en: Date.now() })); } catch {}
+}
+function leerTiradaBorrada(nombre) {
+  try {
+    const l = JSON.parse(localStorage.getItem(claveBorrada(nombre)) || "null");
+    return l && typeof l === "object" ? l : null;
+  } catch { return null; }
+}
+const nuevoIdTirada = () => (typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `t${Date.now()}${Math.random().toString(36).slice(2, 8)}`);
+function limpiarTiradaBorrada(nombre) {
+  try { localStorage.removeItem(claveBorrada(nombre)); } catch {}
+}
+
+// Apunta que ESTE aparato ya llegó a subir su tirada al servidor. Si más
+// tarde el servidor no tiene ninguna, la explicación más probable es que se
+// terminó o descartó en otro aparato, y subir la copia local la resucitaría
+// allí. Sin el apunte (nunca se subió: sin red, tabla recién creada) sí se sube.
+const claveSubida = (nombre) => `pir-tirada-subida-${nombre}`;
+const tiradaYaSubida = (nombre) => { try { return !!localStorage.getItem(claveSubida(nombre)); } catch { return false; } };
+const marcarTiradaSubida = (nombre) => { try { localStorage.setItem(claveSubida(nombre), "1"); } catch {} };
+const limpiarTiradaSubida = (nombre) => { try { localStorage.removeItem(claveSubida(nombre)); } catch {} };
+
+function leerTiradaServidor() {
+  return enOrdenTirada(async () => {
+    // `undefined` = no se pudo leer (error, plazo, sin tabla); `null` = se leyó
+    // y NO hay tirada. No es lo mismo: actuar como si estuviera vacío por un
+    // fallo de red borraría la copia buena del navegador.
+    if (tablaTiradasAusente) return undefined;
+    try {
+      const { data, error } = await conTiempoLimite(
+        supabase.from(TABLA_TIRADAS).select("datos").limit(1),
+        ESPERA_TIRADA_SERVIDOR_MS, "tardando"
+      );
+      if (faltaTablaTiradas(error)) tablaTiradasAusente = true;
+      if (error || !Array.isArray(data)) return undefined;
+      if (!data[0]) return null;
+      const d = data[0].datos;
+      return d && Array.isArray(d.poolIds) && d.poolIds.length > 0 ? d : null;
+    } catch {
+      return undefined;
+    }
+  });
+}
+
+function guardarTiradaServidor(nombre, datos) {
+  return enOrdenTirada(async () => {
+    if (tablaTiradasAusente) return;
+    try {
+      const { error } = await conTiempoLimite(
+        supabase.from(TABLA_TIRADAS).upsert({ name: nombre, datos, actualizado_en: new Date().toISOString() }, { onConflict: "user_id" }),
+        ESPERA_TIRADA_SERVIDOR_MS, "tardando"
+      );
+      if (faltaTablaTiradas(error)) tablaTiradasAusente = true;
+      else if (!error) marcarTiradaSubida(nombre);
+    } catch {}
+  });
+}
+
+function borrarTiradaServidor(nombre, idTirada) {
+  if (tablaTiradasAusente) return Promise.resolve();   // no hay nada que borrar ni que reintentar
+  marcarTiradaBorrada(nombre, idTirada);
+  return enOrdenTirada(async () => {
+    limpiarTiradaSubida(nombre);   // aquí y no antes: una subida en cola que acabe de salir bien lo volvería a poner
+    try {
+      // RLS limita el borrado a la fila del propio usuario; PostgREST exige
+      // algún filtro, y este es el más ancho posible.
+      const { error } = await conTiempoLimite(
+        supabase.from(TABLA_TIRADAS).delete().not("user_id", "is", null),
+        ESPERA_TIRADA_SERVIDOR_MS, "tardando"
+      );
+      // La lápida NO se quita aquí aunque el borrado salga bien: una subida que
+      // se pasó del plazo puede aterrizar DESPUÉS y recrear la fila. Se quita
+      // al abrir, cuando una lectura confirma que ya no hay nada (o que lo que
+      // hay es otra tirada).
+      if (faltaTablaTiradas(error)) { tablaTiradasAusente = true; limpiarTiradaBorrada(nombre); }
+    } catch {}
+  });
 }
 
 // El giro del día se guarda aquí, no solo en el estado de React: la ruleta
@@ -2944,15 +3061,99 @@ function Simulacros({ questions, user, onStreakAnswer, onProgresoDiario, onFallo
 
   // El banco puede no estar cargado aún al montar, así que la reconstrucción
   // se hace aquí y no al leer. Si alguna pregunta ya no existe (se corrigió
-  // el banco entre medias) se descarta la tirada entera: rellenar huecos
-  // descuadraría los índices y las respuestas ya dadas.
+  // el banco entre medias) se quitan SOLO esas y el resto sigue: antes se
+  // descartaba la tirada entera y con ella 150 respuestas. NO volver a
+  // "todo o nada" (ver `reconstruirTirada` y el apartado de la tirada en el
+  // servidor de CLAUDE.md).
   const tiradaLista = useMemo(
     () => reconstruirTirada(tiradaGuardada, questions),
     [tiradaGuardada, questions]
   );
 
+  // Subida al servidor: se agrupa (varias respuestas seguidas son una sola
+  // subida) y se intenta adelantar al esconderse la página, que es cuando un
+  // móvil la suspende. Es a mejor esfuerzo: una petición normal puede no
+  // llegar a salir si el sistema congela la página a la vez, y entonces el
+  // servidor se queda una respuesta por detrás (la copia del navegador no).
+  const subidaTiradaRef = useRef(null);
+  const ultimaTiradaRef = useRef(null);
+  // Identifica ESTA tirada, para que una lápida de borrado no se confunda con
+  // otra posterior ni dependa del reloj de ningún aparato.
+  const tiradaIdRef = useRef(null);
+
+  // Quien manda en la pantalla mientras la lectura del servidor está en el
+  // aire: si en ese rato descartas, terminas o empiezas otra tirada, la
+  // respuesta tardía no puede resucitar la vieja.
+  const estadoRef = useRef("config");
+  estadoRef.current = state;
+  const descartadaRef = useRef(false);
+
+  // Al abrir: si el servidor tiene una copia más reciente que la del
+  // navegador (otro dispositivo, o el navegador la perdió) se usa esa; y si la
+  // del navegador es más reciente, se sube.
+  useEffect(() => {
+    let vivo = true;
+    leerTiradaServidor().then((remota) => {
+      if (!vivo || descartadaRef.current || estadoRef.current !== "config") return;
+      if (remota === undefined) return;   // no se pudo leer: no se decide nada
+      const lapida = leerTiradaBorrada(user.name);
+      if (remota && lapida) {
+        // ¿Es la misma tirada que se terminó o descartó? Por identidad si la
+        // hay; si es una de antes de que existiera, por fechas.
+        const esLaMisma = remota.tiradaId && lapida.id ? remota.tiradaId === lapida.id : (remota.guardadoEn || 0) <= (lapida.en || 0);
+        if (esLaMisma) { borrarTiradaServidor(user.name, lapida.id); return; }   // su borrado no llegó: se reintenta
+        limpiarTiradaBorrada(user.name);   // es otra, posterior y buena
+      }
+      const local = leerTiradaGuardada(user.name);
+      if (!remota) limpiarTiradaBorrada(user.name);   // confirmado: ya no queda nada que vigilar
+      if (!remota) {
+        // Confirmado: no hay copia en el servidor. Si este aparato ya la había
+        // subido, lo más probable es que se terminó o descartó en otro: NO se
+        // vuelve a subir (la resucitaría allí). La copia local se deja como
+        // está a propósito: borrarla por "el servidor no la ve" sería perder un
+        // examen entero si el servidor falla por otro motivo (una política de
+        // lectura mal puesta devuelve vacío sin dar error), y lo peor que pasa
+        // si se deja es ver una tirada vieja que se descarta con un toque.
+        // Si nunca se subió (sin red, tabla recién creada), sí se sube.
+        if (local && !tiradaYaSubida(user.name)) guardarTiradaServidor(user.name, local);
+        return;
+      }
+      if (Date.now() - (remota.guardadoEn || 0) > MAX_EDAD_TIRADA_MS) {
+        borrarTiradaServidor(user.name, remota.tiradaId);   // caducada: no se queda ahí para siempre
+        if (local && local.tiradaId !== remota.tiradaId && Date.now() - (local.guardadoEn || 0) <= MAX_EDAD_TIRADA_MS) guardarTiradaServidor(user.name, local);
+        return;
+      }
+      const mejor = tiradaMasReciente(local, remota);
+      if (mejor === remota && remota !== local) {
+        guardarTirada(user.name, remota);
+        setTiradaGuardada((actual) => tiradaMasReciente(actual, remota));
+      } else if (local && local !== remota) {
+        guardarTiradaServidor(user.name, local);
+      }
+    });
+    return () => { vivo = false; };
+  }, [user.name]);
+
+  useEffect(() => {
+    const subirYa = () => {
+      if (!ultimaTiradaRef.current) return;
+      clearTimeout(subidaTiradaRef.current); subidaTiradaRef.current = null;
+      const datos = ultimaTiradaRef.current; ultimaTiradaRef.current = null;
+      guardarTiradaServidor(user.name, datos);
+    };
+    const alEsconder = () => { if (document.visibilityState === "hidden") subirYa(); };
+    document.addEventListener("visibilitychange", alEsconder);
+    window.addEventListener("pagehide", subirYa);
+    return () => {
+      document.removeEventListener("visibilitychange", alEsconder);
+      window.removeEventListener("pagehide", subirYa);
+      subirYa();   // la sección se desmonta (p. ej. al tocar la pestaña abierta): no se pierde la subida pendiente
+    };
+  }, [user.name]);
+
   const continuarTirada = () => {
     if (!tiradaLista) return;
+    tiradaIdRef.current = tiradaLista.tiradaId || null;
     setPool(tiradaLista.pool); setPoolOriginal(tiradaLista.poolOriginal);
     setIdx(tiradaLista.idx); setAnswers(tiradaLista.answers); setResultados(tiradaLista.resultados);
     setPrimerIntento(tiradaLista.primerIntento || null); setPreguntaAbierta(null);
@@ -2966,7 +3167,17 @@ function Simulacros({ questions, user, onStreakAnswer, onProgresoDiario, onFallo
   };
 
   const descartarTirada = () => {
+    // Un toque de más aquí tiraba un examen de 150 preguntas: se pregunta.
+    // A partir de la 2.ª vuelta `answers` solo trae las repetidas: lo contestado
+    // de verdad está en `resultados` y en el total de la primera vuelta.
+    const n = tiradaLista
+      ? Math.max(tiradaLista.answers.length, Object.keys(tiradaLista.resultados || {}).length, (tiradaLista.primerIntento && tiradaLista.primerIntento.total) || 0)
+      : 0;
+    if (n > 0 && typeof window !== "undefined" && !window.confirm(`¿Descartar esta autoevaluación? Llevas ${n} preguntas contestadas y no se podrá recuperar.`)) return;
+    descartadaRef.current = true;
+    clearTimeout(subidaTiradaRef.current); subidaTiradaRef.current = null; ultimaTiradaRef.current = null;
     borrarTirada(user.name);
+    borrarTiradaServidor(user.name, (tiradaLista && tiradaLista.tiradaId) || (tiradaGuardada && tiradaGuardada.tiradaId));
     setTiradaGuardada(null);
   };
 
@@ -2989,7 +3200,9 @@ function Simulacros({ questions, user, onStreakAnswer, onProgresoDiario, onFallo
     if (state !== "running" || pool.length === 0) return;
     const poolIds = pool.map((q) => q.id);
     const mismos = poolOriginal.length === pool.length && poolOriginal.every((q, i) => q.id === poolIds[i]);
-    guardarTirada(user.name, {
+    if (!tiradaIdRef.current) tiradaIdRef.current = nuevoIdTirada();
+    const datosTirada = {
+      tiradaId: tiradaIdRef.current,
       guardadoEn: Date.now(),
       poolIds,
       poolOriginalIds: mismos ? null : poolOriginal.map((q) => q.id),
@@ -2998,16 +3211,28 @@ function Simulacros({ questions, user, onStreakAnswer, onProgresoDiario, onFallo
       primerIntento,
       answers: answers.map((a) => ({ qId: a.qId, selected: a.selected, correct: a.correct })),
       resultados: Object.values(resultados).map((a) => ({ qId: a.qId, selected: a.selected, correct: a.correct })),
-    });
+    };
+    guardarTirada(user.name, datosTirada);
+    ultimaTiradaRef.current = datosTirada;
+    clearTimeout(subidaTiradaRef.current);
+    subidaTiradaRef.current = setTimeout(() => {
+      subidaTiradaRef.current = null; ultimaTiradaRef.current = null;
+      guardarTiradaServidor(user.name, datosTirada);
+    }, RETARDO_SUBIDA_TIRADA_MS);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state, idx, ronda, answers, resultados, selected, revealed, rachaViva, pool, poolOriginal]);
 
   // Al terminar ya no hay nada que retomar.
   useEffect(() => {
-    if (state === "done") { borrarTirada(user.name); setTiradaGuardada(null); }
+    if (state === "done") {
+      descartadaRef.current = true;
+      clearTimeout(subidaTiradaRef.current); subidaTiradaRef.current = null; ultimaTiradaRef.current = null;
+      borrarTirada(user.name); borrarTiradaServidor(user.name, tiradaIdRef.current); tiradaIdRef.current = null; setTiradaGuardada(null);
+    }
   }, [state, user.name]);
 
   const start = () => {
+    tiradaIdRef.current = nuevoIdTirada();
     if (filtradas.length === 0) return;
     const cantidad = Math.max(1, Math.min(typeof numPreguntas === "number" && numPreguntas > 0 ? numPreguntas : CANTIDAD_POR_DEFECTO, filtradas.length));
     const elegidas = tomarPreguntas(filtradas, cursosSel, cantidad);
@@ -3020,6 +3245,7 @@ function Simulacros({ questions, user, onStreakAnswer, onProgresoDiario, onFallo
   };
 
   const startRelampago = () => {
+    tiradaIdRef.current = nuevoIdTirada();
     const examenes = questions.filter((q) => !q.inventada && esExamen(q.curso));
     if (examenes.length === 0) return;
     const shuffled = [...examenes].sort(() => Math.random() - 0.5);
@@ -3179,6 +3405,13 @@ function Simulacros({ questions, user, onStreakAnswer, onProgresoDiario, onFallo
               <div style={{ fontFamily: D, fontWeight: 800, fontSize: 24, lineHeight: 1, letterSpacing: "-0.02em", textTransform: "uppercase", color: "var(--negro)", margin: "8px 0 12px" }}>
                 {titulo}
               </div>
+              {tiradaLista.descartadas > 0 && (
+                <div style={{ fontSize: 12.5, color: "var(--humo)", margin: "-4px 0 12px" }}>
+                  {tiradaLista.descartadas === 1
+                    ? "1 pregunta de este examen ya no está en el banco y se ha quitado."
+                    : `${tiradaLista.descartadas} preguntas de este examen ya no están en el banco y se han quitado.`}
+                </div>
+              )}
               {!tiradaLista.relampago && (
                 <div style={{ height: 3, borderRadius: 3, background: "var(--linea)", overflow: "hidden", marginBottom: 14 }}>
                   <div style={{ height: "100%", width: `${Math.round((hechas / Math.max(total, 1)) * 100)}%`, background: "var(--negro)" }} />
