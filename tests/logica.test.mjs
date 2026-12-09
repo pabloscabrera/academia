@@ -425,6 +425,32 @@ test("una tirada aguanta cuatro días y una semana; solo caduca pasados tres mes
   assert.equal(reconstruirTirada({ ...guardada, guardadoEn: Date.now() - 100 * dia }, preguntas), null, "pero no es para siempre");
 });
 
+test("la nota de la primera vuelta se recalcula cuando desaparece una pregunta (nunca pasa del 100 %)", () => {
+  // Segunda vuelta en marcha: la primera ya cerró con 3 de 4. Se borra una de
+  // las acertadas; sin recalcular, 3 aciertos contra un total de 3 = bien,
+  // pero borrando una FALLADA daría 3 contra 3 también cuando eran 3 de 3.
+  const g = {
+    guardadoEn: Date.now(), poolIds: ["d"], poolOriginalIds: ["a", "b", "c", "d"], idx: 0, ronda: 2,
+    primerIntento: { correctCount: 3, total: 4 }, answers: [],
+    resultados: [
+      { qId: "a", selected: 1, correct: true }, { qId: "b", selected: 1, correct: true },
+      { qId: "c", selected: 1, correct: true }, { qId: "d", selected: 0, correct: false },
+    ],
+  };
+  const sinA = reconstruirTirada(g, preguntas.filter((q) => q.id !== "a"));
+  assert.equal(sinA.primerIntento.total, 3);
+  assert.equal(sinA.primerIntento.correctCount, 2, "se quita un acierto, no se queda en 3");
+  const sinD = reconstruirTirada({ ...g, poolIds: ["a", "b", "c", "d"] }, preguntas.filter((q) => q.id !== "d"));
+  assert.equal(sinD.primerIntento.total, 3);
+  assert.equal(sinD.primerIntento.correctCount, 3, "quitar la fallada deja 3 de 3");
+  assert.ok(sinD.primerIntento.correctCount <= sinD.primerIntento.total);
+});
+
+test("sin preguntas borradas la nota de la primera vuelta no se toca", () => {
+  const g = { ...guardada, primerIntento: { correctCount: 2, total: 4 } };
+  assert.deepEqual(reconstruirTirada(g, preguntas).primerIntento, { correctCount: 2, total: 4 });
+});
+
 test("de las dos copias (navegador y servidor) manda la guardada más tarde", () => {
   const vieja = { guardadoEn: 100, idx: 1 }, nueva = { guardadoEn: 200, idx: 5 };
   assert.equal(tiradaMasReciente(vieja, nueva), nueva);

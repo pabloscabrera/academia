@@ -238,7 +238,8 @@ export function reconstruirTirada(guardada, questions, ahora = Date.now()) {
   if (!(guardada.idx >= 0 && guardada.idx < idsPool.length)) return null;
   const pool = idsPool.filter(hay).map((id) => porId.get(id));
   if (pool.length === 0) return null;
-  const poolOriginal = (guardada.poolOriginalIds || idsPool).filter(hay).map((id) => porId.get(id));
+  const idsOriginal = guardada.poolOriginalIds || idsPool;
+  const poolOriginal = idsOriginal.filter(hay).map((id) => porId.get(id));
   const enCursoExiste = hay(idsPool[guardada.idx]);
   const delante = idsPool.slice(0, guardada.idx).filter(hay).length;
   const idx = Math.min(delante, pool.length - 1);
@@ -248,7 +249,18 @@ export function reconstruirTirada(guardada, questions, ahora = Date.now()) {
     const pregunta = porId.get(a.qId);
     if (pregunta) resultados[a.qId] = { ...a, pregunta };
   });
-  const base = { ...guardada, pool, poolOriginal: poolOriginal.length ? poolOriginal : pool, idx, answers, resultados, descartadas: idsPool.length - pool.length };
+  const poolFinal = poolOriginal.length ? poolOriginal : pool;
+  // La nota de la primera vuelta se calculó con las preguntas de entonces: si
+  // alguna ya no existe habría que quitarla también de ahí, o el total (que se
+  // lee de poolOriginal) y los aciertos hablarían de exámenes distintos —
+  // incluso pasando del 100 %—. `resultados` guarda el PRIMER intento de cada
+  // pregunta, así que se vuelve a contar desde ahí. El relámpago no llega a
+  // esto: su nota se escribe al terminar y ya no se retoma.
+  let primerIntento = guardada.primerIntento;
+  if (primerIntento && !guardada.relampago && idsOriginal.length !== poolOriginal.length) {
+    primerIntento = { ...primerIntento, correctCount: Object.values(resultados).filter((r) => r.correct).length, total: poolFinal.length };
+  }
+  const base = { ...guardada, pool, poolOriginal: poolFinal, idx, answers, resultados, primerIntento, descartadas: idsOriginal.length - poolOriginal.length };
   // Si la pregunta en curso es una de las que ya no existen, lo elegido en
   // ella no vale para la que ocupa ahora su sitio.
   return enCursoExiste ? base : { ...base, selected: null, revealed: false };

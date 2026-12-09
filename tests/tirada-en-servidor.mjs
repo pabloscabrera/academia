@@ -26,15 +26,16 @@ const TODAS = Array.from({ length: 10 }, (_, i) => ({
 }));
 
 const almacen = { fila: null, subidas: 0, borrados: 0 };   // la tabla del servidor
-let tablaExiste = true;
+let tablaExiste = true, borradoFalla = false, retrasoLectura = 0;
 const json = (r, b, h, status = 200) => r.fulfill({ status, contentType: "application/json", headers: h, body: typeof b === "string" ? b : JSON.stringify(b) });
 
 let fallo = null;
 const navegador = await chromium.launch();
 
 // Un navegador "nuevo": almacenamiento vacío, la misma sesión y el mismo servidor.
-async function abrir(preguntas = TODAS) {
+async function abrir(preguntas = TODAS, { local = null } = {}) {
   const ctx = await navegador.newContext({ viewport: { width: 1024, height: 900 } });
+  if (local) await ctx.addInitScript((l) => localStorage.setItem("pir-tirada-prueba", JSON.stringify(l)), local);
   await ctx.addInitScript(() => {
     localStorage.setItem("sb-slwifwjwtipoqtkhbhbr-auth-token", JSON.stringify({
       access_token: "x", refresh_token: "y", expires_at: 9999999999,
@@ -43,16 +44,19 @@ async function abrir(preguntas = TODAS) {
   });
   await ctx.route(`**${SB}/rest/**`, (r) => json(r, []));
   await ctx.route(`**${SB}/auth/**`, (r) => json(r, {}));
-  await ctx.route(`**${SB}/rest/v1/tiradas_guardadas*`, (r) => {
+  await ctx.route(`**${SB}/rest/v1/tiradas_guardadas*`, async (r) => {
     const m = r.request().method();
     if (!tablaExiste) return json(r, { code: "42P01", message: 'relation "public.tiradas_guardadas" does not exist' }, undefined, 404);
-    if (m === "GET") return json(r, almacen.fila ? [{ datos: almacen.fila }] : []);
+    if (m === "GET") { if (retrasoLectura) await esperar(retrasoLectura); return json(r, almacen.fila ? [{ datos: almacen.fila }] : []); }
     if (m === "POST") {
       const cuerpo = JSON.parse(r.request().postData() || "{}");
       almacen.fila = (Array.isArray(cuerpo) ? cuerpo[0] : cuerpo).datos; almacen.subidas++;
       return json(r, []);
     }
-    if (m === "DELETE") { almacen.fila = null; almacen.borrados++; return json(r, []); }
+    if (m === "DELETE") {
+      if (borradoFalla) return json(r, { message: "servidor caído" }, undefined, 500);
+      almacen.fila = null; almacen.borrados++; return json(r, []);
+    }
     return json(r, []);
   });
   await ctx.route(`**${SB}/rest/v1/preguntas*`, (r) => {
@@ -153,6 +157,40 @@ try {
   await esperar(1500);
   console.log(`   ACEPTAR: ya no está a medias=${!(await aMedias(p))}, borrado del servidor=${almacen.fila === null}`);
   if (await aMedias(p) || almacen.fila !== null) throw new Error("5) aceptar no borró la tirada de los dos sitios");
+  await p.ctx.close();
+
+  // --- 5b) El borrado NO llega al servidor: no resucita el examen terminado ---
+  almacen.fila = { ...guardadaBuena, guardadoEn: Date.now() };
+  p = await abrir();
+  p.aceptar = true;
+  if (!(await aMedias(p))) throw new Error("5b) el montaje no ofreció la tirada");
+  borradoFalla = true;
+  await p.getByRole("button", { name: "Descartar" }).click();
+  await esperar(1500);
+  const sigueEnServidor = almacen.fila !== null;
+  borradoFalla = false;
+  await p.reload({ waitUntil: "domcontentloaded" }); await esperar(5000);
+  await p.locator(".nav-app button", { hasText: /exámenes/i }).click(); await esperar(1500);
+  const resucito = !!(await aMedias(p));
+  console.log(`5b) borrado fallido: servidor aún la tenía=${sigueEnServidor}; tras reabrir se ofrece de nuevo=${resucito}; reintento borró del servidor=${almacen.fila === null}`);
+  if (!sigueEnServidor) throw new Error("5b) el montaje no simuló el borrado fallido");
+  if (resucito) throw new Error("5b) la tirada descartada volvió a ofrecerse por culpa de un borrado perdido");
+  if (almacen.fila !== null) throw new Error("5b) no se reintentó el borrado al reabrir");
+  await p.ctx.close();
+
+  // --- 5c) Descartar mientras la lectura del servidor sigue en el aire ---
+  almacen.fila = { ...guardadaBuena, guardadoEn: Date.now() };
+  retrasoLectura = 9000;
+  p = await abrir(TODAS, { local: { ...guardadaBuena, guardadoEn: Date.now() } });
+  p.aceptar = true;
+  if (!(await aMedias(p))) throw new Error("5c) el montaje no ofreció la tirada local");
+  await p.getByRole("button", { name: "Descartar" }).click();
+  await esperar(11000);   // la lectura lenta vuelve con la copia vieja
+  retrasoLectura = 0;
+  const volvio = !!(await aMedias(p));
+  const claveLocal = await p.evaluate(() => localStorage.getItem("pir-tirada-prueba"));
+  console.log(`5c) lectura tardía tras descartar: vuelve a ofrecerse=${volvio}, copia local resucitada=${!!claveLocal}`);
+  if (volvio || claveLocal) throw new Error("5c) la respuesta tardía del servidor resucitó la tirada descartada");
   await p.ctx.close();
 
   // --- 6) Sin la tabla (migración sin ejecutar) la app va como antes: solo navegador ---
