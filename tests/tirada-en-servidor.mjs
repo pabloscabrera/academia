@@ -33,8 +33,9 @@ let fallo = null;
 const navegador = await chromium.launch();
 
 // Un navegador "nuevo": almacenamiento vacío, la misma sesión y el mismo servidor.
-async function abrir(preguntas = TODAS, { local = null, subida = false } = {}) {
+async function abrir(preguntas = TODAS, { local = null, subida = false, lapida = null } = {}) {
   const ctx = await navegador.newContext({ viewport: { width: 1024, height: 900 } });
+  if (lapida) await ctx.addInitScript((l) => localStorage.setItem("pir-tirada-borrada-prueba", JSON.stringify(l)), lapida);
   if (subida) await ctx.addInitScript(() => localStorage.setItem("pir-tirada-subida-prueba", "1"));
   if (local) await ctx.addInitScript((l) => localStorage.setItem("pir-tirada-prueba", JSON.stringify(l)), local);
   await ctx.addInitScript(() => {
@@ -206,6 +207,16 @@ try {
   await esperar(1500);
   console.log(`   y si nunca se había subido: servidor=${almacen.fila ? "recibida" : "vacío"}`);
   if (!almacen.fila) throw new Error("5d) una tirada que nunca llegó al servidor no se subió al abrir");
+  await p.ctx.close();
+  almacen.fila = guardadaBuena;
+
+  // --- 5e) Una tirada buena de otro aparato con el reloj ATRASADO no se confunde con la descartada ---
+  almacen.fila = { ...guardadaBuena, tiradaId: "nueva", guardadoEn: Date.now() - 10 * 60 * 1000 };
+  p = await abrir(TODAS, { lapida: { id: "vieja", en: Date.now() } });
+  await esperar(1500);
+  const r5e = await aMedias(p);
+  console.log(`5e) lápida de otra tirada y la del servidor con fecha ANTERIOR (reloj atrasado): se ofrece=${!!r5e}, el servidor la conserva=${almacen.fila !== null}`);
+  if (!r5e || almacen.fila === null) throw new Error("5e) se borró una tirada buena por comparar relojes de aparatos distintos");
   await p.ctx.close();
   almacen.fila = guardadaBuena;
 
