@@ -256,6 +256,11 @@ const RETARDO_SUBIDA_TIRADA_MS = 1200;
 // independientes y sin esto no hay orden garantizado: una subida lenta que
 // saliera justo antes del borrado de un examen terminado podía llegar DESPUÉS
 // y resucitarlo en el servidor.
+// Si la tabla no existe (migración sin ejecutar) no se vuelve a llamar en esta
+// carga: cada visita costaría una lectura y una subida condenadas a fallar.
+let tablaTiradasAusente = false;
+const faltaTablaTiradas = (e) => !!e && (e.code === "42P01" || e.code === "PGRST205");
+
 let colaServidorTirada = Promise.resolve();
 const enOrdenTirada = (tarea) => {
   const p = colaServidorTirada.then(tarea, tarea);
@@ -278,13 +283,24 @@ function limpiarTiradaBorrada(nombre) {
   try { localStorage.removeItem(claveBorrada(nombre)); } catch {}
 }
 
+// Apunta que ESTE aparato ya llegó a subir su tirada al servidor. Si más
+// tarde el servidor no tiene ninguna, la explicación más probable es que se
+// terminó o descartó en otro aparato, y subir la copia local la resucitaría
+// allí. Sin el apunte (nunca se subió: sin red, tabla recién creada) sí se sube.
+const claveSubida = (nombre) => `pir-tirada-subida-${nombre}`;
+const tiradaYaSubida = (nombre) => { try { return !!localStorage.getItem(claveSubida(nombre)); } catch { return false; } };
+const marcarTiradaSubida = (nombre) => { try { localStorage.setItem(claveSubida(nombre), "1"); } catch {} };
+const limpiarTiradaSubida = (nombre) => { try { localStorage.removeItem(claveSubida(nombre)); } catch {} };
+
 function leerTiradaServidor() {
   return enOrdenTirada(async () => {
+    if (tablaTiradasAusente) return null;
     try {
       const { data, error } = await conTiempoLimite(
         supabase.from(TABLA_TIRADAS).select("datos").limit(1),
         ESPERA_TIRADA_SERVIDOR_MS, "tardando"
       );
+      if (faltaTablaTiradas(error)) tablaTiradasAusente = true;
       if (error || !Array.isArray(data) || !data[0]) return null;
       const d = data[0].datos;
       return d && Array.isArray(d.poolIds) && d.poolIds.length > 0 ? d : null;
@@ -296,16 +312,21 @@ function leerTiradaServidor() {
 
 function guardarTiradaServidor(nombre, datos) {
   return enOrdenTirada(async () => {
+    if (tablaTiradasAusente) return;
     try {
-      await conTiempoLimite(
+      const { error } = await conTiempoLimite(
         supabase.from(TABLA_TIRADAS).upsert({ name: nombre, datos, actualizado_en: new Date().toISOString() }, { onConflict: "user_id" }),
         ESPERA_TIRADA_SERVIDOR_MS, "tardando"
       );
+      if (faltaTablaTiradas(error)) tablaTiradasAusente = true;
+      else if (!error) marcarTiradaSubida(nombre);
     } catch {}
   });
 }
 
 function borrarTiradaServidor(nombre) {
+  limpiarTiradaSubida(nombre);
+  if (tablaTiradasAusente) return Promise.resolve();   // no hay nada que borrar ni que reintentar
   marcarTiradaBorrada(nombre);
   return enOrdenTirada(async () => {
     try {
@@ -315,7 +336,8 @@ function borrarTiradaServidor(nombre) {
         supabase.from(TABLA_TIRADAS).delete().not("user_id", "is", null),
         ESPERA_TIRADA_SERVIDOR_MS, "tardando"
       );
-      if (!error) limpiarTiradaBorrada(nombre);
+      if (!error || faltaTablaTiradas(error)) limpiarTiradaBorrada(nombre);
+      if (faltaTablaTiradas(error)) tablaTiradasAusente = true;
     } catch {}
   });
 }
@@ -3025,8 +3047,10 @@ function Simulacros({ questions, user, onStreakAnswer, onProgresoDiario, onFallo
 
   // El banco puede no estar cargado aún al montar, así que la reconstrucción
   // se hace aquí y no al leer. Si alguna pregunta ya no existe (se corrigió
-  // el banco entre medias) se descarta la tirada entera: rellenar huecos
-  // descuadraría los índices y las respuestas ya dadas.
+  // el banco entre medias) se quitan SOLO esas y el resto sigue: antes se
+  // descartaba la tirada entera y con ella 150 respuestas. NO volver a
+  // "todo o nada" (ver `reconstruirTirada` y el apartado de la tirada en el
+  // servidor de CLAUDE.md).
   const tiradaLista = useMemo(
     () => reconstruirTirada(tiradaGuardada, questions),
     [tiradaGuardada, questions]
@@ -3064,7 +3088,13 @@ function Simulacros({ questions, user, onStreakAnswer, onProgresoDiario, onFallo
         limpiarTiradaBorrada(user.name);   // es una tirada posterior, buena
       }
       const local = leerTiradaGuardada(user.name);
-      if (!remota) { if (local) guardarTiradaServidor(user.name, local); return; }
+      if (!remota) {
+        // Sin copia en el servidor: si este aparato ya la había subido, se
+        // terminó o descartó en otro y NO se vuelve a subir (la resucitaría
+        // allí); si nunca se subió, sí.
+        if (local && !tiradaYaSubida(user.name)) guardarTiradaServidor(user.name, local);
+        return;
+      }
       const mejor = tiradaMasReciente(local, remota);
       if (mejor === remota && remota !== local) {
         if (Date.now() - (remota.guardadoEn || 0) > MAX_EDAD_TIRADA_MS) return;

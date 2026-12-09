@@ -33,8 +33,9 @@ let fallo = null;
 const navegador = await chromium.launch();
 
 // Un navegador "nuevo": almacenamiento vacío, la misma sesión y el mismo servidor.
-async function abrir(preguntas = TODAS, { local = null } = {}) {
+async function abrir(preguntas = TODAS, { local = null, subida = false } = {}) {
   const ctx = await navegador.newContext({ viewport: { width: 1024, height: 900 } });
+  if (subida) await ctx.addInitScript(() => localStorage.setItem("pir-tirada-subida-prueba", "1"));
   if (local) await ctx.addInitScript((l) => localStorage.setItem("pir-tirada-prueba", JSON.stringify(l)), local);
   await ctx.addInitScript(() => {
     localStorage.setItem("sb-slwifwjwtipoqtkhbhbr-auth-token", JSON.stringify({
@@ -192,6 +193,21 @@ try {
   console.log(`5c) lectura tardía tras descartar: vuelve a ofrecerse=${volvio}, copia local resucitada=${!!claveLocal}`);
   if (volvio || claveLocal) throw new Error("5c) la respuesta tardía del servidor resucitó la tirada descartada");
   await p.ctx.close();
+
+  // --- 5d) Otro aparato terminó el examen: la copia local vieja no lo resucita allí ---
+  almacen.fila = null; const subidasAntes = almacen.subidas;
+  p = await abrir(TODAS, { local: { ...guardadaBuena, guardadoEn: Date.now() }, subida: true });
+  await esperar(1500);
+  console.log(`5d) servidor sin tirada y esta copia YA se había subido: subidas nuevas=${almacen.subidas - subidasAntes}, servidor=${almacen.fila === null ? "vacío" : "RESUCITADA"}`);
+  if (almacen.fila !== null) throw new Error("5d) subió una copia vieja y resucitó en el servidor un examen terminado en otro aparato");
+  await p.ctx.close();
+  // ...pero si NUNCA se había subido (sin red, tabla recién creada), sí se sube.
+  p = await abrir(TODAS, { local: { ...guardadaBuena, guardadoEn: Date.now() } });
+  await esperar(1500);
+  console.log(`   y si nunca se había subido: servidor=${almacen.fila ? "recibida" : "vacío"}`);
+  if (!almacen.fila) throw new Error("5d) una tirada que nunca llegó al servidor no se subió al abrir");
+  await p.ctx.close();
+  almacen.fila = guardadaBuena;
 
   // --- 6) Sin la tabla (migración sin ejecutar) la app va como antes: solo navegador ---
   tablaExiste = false;

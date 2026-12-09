@@ -243,11 +243,17 @@ export function reconstruirTirada(guardada, questions, ahora = Date.now()) {
   const enCursoExiste = hay(idsPool[guardada.idx]);
   const delante = idsPool.slice(0, guardada.idx).filter(hay).length;
   const idx = Math.min(delante, pool.length - 1);
-  const answers = (guardada.answers || []).filter((a) => hay(a.qId)).map((a) => ({ ...a, pregunta: porId.get(a.qId) }));
+  // Si la pregunta en curso y todas las que venían detrás ya no existen, no
+  // queda nada por delante y `idx` se queda en la última que sobrevive, que
+  // YA está contestada: se le quita su respuesta para que se pueda volver a
+  // contestar, y no salga dos veces en `answers` (inflando la nota).
+  const sinNadaPorDelante = !enCursoExiste && delante >= pool.length;
+  const enCursoId = sinNadaPorDelante ? pool[idx].id : null;
+  const answers = (guardada.answers || []).filter((a) => hay(a.qId) && a.qId !== enCursoId).map((a) => ({ ...a, pregunta: porId.get(a.qId) }));
   const resultados = {};
   (guardada.resultados || []).forEach((a) => {
     const pregunta = porId.get(a.qId);
-    if (pregunta) resultados[a.qId] = { ...a, pregunta };
+    if (pregunta && a.qId !== enCursoId) resultados[a.qId] = { ...a, pregunta };
   });
   const poolFinal = poolOriginal.length ? poolOriginal : pool;
   // La nota de la primera vuelta se calculó con las preguntas de entonces: si

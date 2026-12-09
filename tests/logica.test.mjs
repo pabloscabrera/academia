@@ -405,9 +405,14 @@ test("si desaparece justo la pregunta en curso, pasa a la siguiente y no arrastr
   assert.equal(r.revealed, false);
 });
 
-test("si desaparece la última y ibas en ella, no se sale del pool", () => {
-  const r = reconstruirTirada({ ...guardada, idx: 3 }, preguntas.filter((q) => q.id !== "d"));
+test("si desaparece la última y ibas en ella, no se sale del pool ni se contesta dos veces la anterior", () => {
+  const g = { ...guardada, idx: 3, answers: [{ qId: "a", selected: 1, correct: true }, { qId: "b", selected: 1, correct: true }, { qId: "c", selected: 1, correct: true }] };
+  const r = reconstruirTirada(g, preguntas.filter((q) => q.id !== "d"));
   assert.ok(r.idx >= 0 && r.idx < r.pool.length);
+  const enCurso = r.pool[r.idx].id;
+  assert.equal(enCurso, "c", "queda en la última que sobrevive");
+  assert.ok(!r.answers.some((a) => a.qId === enCurso), "su respuesta vieja se quita: si no, saldría dos veces en answers al volver a contestarla");
+  assert.equal(new Set(r.answers.map((a) => a.qId)).size, r.answers.length, "ninguna respuesta repetida");
 });
 
 test("solo si desaparece TODO el pool no hay nada que retomar", () => {
