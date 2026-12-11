@@ -743,6 +743,9 @@ export default function AcademiaPIR() {
     // Una sola subida a la vez: con el reintento periódico, el aviso de
     // "vuelve la red" y el de "vuelves a la app" podían solaparse.
     let sincronizando = false;
+    // El reintento periódico no entra hasta que acabe la carga inicial: una subida
+    // que aplicara filas al estado antes de que llegue la carga las vería pisadas.
+    let cargaLista = false;
     const sincronizar = async () => {
       if (sincronizando) return;
       sincronizando = true;
@@ -773,7 +776,13 @@ export default function AcademiaPIR() {
             if (esFalloDeRed(err)) { subida = false; if (activo) setMotivoCola({ texto: motivoDeCola(err), en: Date.now() }); }
             // El servidor la rechaza (permisos, datos): insistir no va a
             // arreglarlo y dejarla ahí bloquearía la cola para siempre.
-            else console.error("No se pudo subir un pendiente de " + tabla + ":", err);
+            else {
+              console.error("No se pudo subir un pendiente de " + tabla + ":", err);
+              // Se descarta (insistir no lo arregla), pero que se SEPA: desde un
+              // iPad la consola no se ve, y si no el cartel desaparece como si
+              // se hubiera guardado.
+              if (activo) setAviso({ texto: mensajeDeEscritura(err, "Subir lo pendiente"), red: false });
+            }
           }
           if (!subida) break;
           // Se relee la cola de verdad en cada paso y solo se quita lo que se
@@ -831,6 +840,7 @@ export default function AcademiaPIR() {
       // Se sincroniza aquí y no en su propio efecto para que no compita con
       // la carga de arriba: subir primero y que luego la carga pisara el
       // resultado con lo que el servidor tenía antes sería una carrera.
+      cargaLista = true;
       await sincronizar();
     })();
 
@@ -840,9 +850,9 @@ export default function AcademiaPIR() {
     // minutos bien. Ahora se reintenta sola cada 15 s mientras haya algo, y al
     // volver a la app.
     const reintento = setInterval(() => {
-      if (document.visibilityState === "visible" && contarCola(leerCola(user.name)) > 0) sincronizar();
+      if (cargaLista && document.visibilityState === "visible" && contarCola(leerCola(user.name)) > 0) sincronizar();
     }, 15000);
-    const alVolverALaApp = () => { if (document.visibilityState === "visible") sincronizar(); };
+    const alVolverALaApp = () => { if (cargaLista && document.visibilityState === "visible") sincronizar(); };
     document.addEventListener("visibilitychange", alVolverALaApp);
     window.addEventListener("online", sincronizar);
     return () => {
@@ -1399,11 +1409,12 @@ export default function AcademiaPIR() {
 
   const encolar = (tabla, claveFila, fila, error) => {
     setMotivoCola({ texto: motivoDeCola(error), en: Date.now() });
-    setPendientes((prev) => {
-      const siguiente = conFila(prev, tabla, claveFila, fila);
-      escribirCola(user.name, siguiente);
-      return siguiente;
-    });
+    // Se lee y se escribe en el almacén EN EL ACTO y no dentro del actualizador
+    // de `setPendientes`, que React ejecuta más tarde: `sincronizar` relee el
+    // almacén como la verdad y se cruzaba con él.
+    const siguiente = conFila(leerCola(user.name), tabla, claveFila, fila);
+    escribirCola(user.name, siguiente);
+    setPendientes(siguiente);
   };
 
   const aplicarFilaServidor = (tabla, fila) => {
