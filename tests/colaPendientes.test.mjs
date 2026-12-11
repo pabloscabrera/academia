@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  colaVacia, esFalloDeRed, contarCola, conFila, sinFila, filasPendientes, CONFLICTO,
+  colaVacia, esFalloDeRed, contarCola, conFila, sinFila, sinFilaSiIgual, motivoDeCola, filasPendientes, CONFLICTO,
 } from "../src/colaPendientes.js";
 
 test("solo se encola lo que falla por red, no lo que rechaza el servidor", () => {
@@ -57,4 +57,31 @@ test("la cola se vacía del todo", () => {
   cola = conFila(cola, "rachas", "rachas", { name: "Pablo" });
   filasPendientes(cola).forEach((f) => { cola = sinFila(cola, f.tabla, f.claveFila); });
   assert.equal(contarCola(cola), 0);
+});
+
+// ---- Subida en paralelo con respuestas nuevas ----
+
+test("una fila subida se quita de la cola solo si no cambió mientras subía", () => {
+  const subida = { name: "a", flashcard_id: "t1", repeticiones: 3 };
+  const cola = conFila(colaVacia(), "flashcards_progreso", "t1", subida);
+  assert.equal(contarCola(sinFilaSiIgual(cola, "flashcards_progreso", "t1", subida)), 0, "igual: se quita");
+  // Mientras subía la v3, llegó una respuesta nueva que dejó la v4 en la cola.
+  const nueva = conFila(colaVacia(), "flashcards_progreso", "t1", { ...subida, repeticiones: 4 });
+  const despues = sinFilaSiIgual(nueva, "flashcards_progreso", "t1", subida);
+  assert.equal(contarCola(despues), 1, "la v4 NO se borra: esa respuesta no se había subido");
+  assert.equal(despues.flashcards_progreso.t1.repeticiones, 4);
+});
+
+test("sinFilaSiIgual con una fila que ya no está, no rompe nada", () => {
+  assert.equal(contarCola(sinFilaSiIgual(colaVacia(), "fallos", "x", { a: 1 })), 0);
+  const conRachas = conFila(colaVacia(), "rachas", "rachas", { name: "a", racha_actual: 2 });
+  assert.equal(contarCola(sinFilaSiIgual(conRachas, "rachas", "rachas", { name: "a", racha_actual: 2 })), 0);
+  assert.equal(contarCola(sinFilaSiIgual(conRachas, "rachas", "rachas", { name: "a", racha_actual: 3 })), 1);
+});
+
+test("el motivo del fallo se dice en cristiano", () => {
+  assert.match(motivoDeCola({ message: "El servidor está tardando demasiado" }), /no contestó/);
+  assert.match(motivoDeCola({ message: "Load failed" }), /se cortó/);
+  assert.match(motivoDeCola({ message: "Failed to fetch" }), /se cortó/);
+  assert.equal(motivoDeCola(null), "motivo desconocido");
 });
