@@ -88,6 +88,29 @@ export function filasPendientes(cola) {
   return salida;
 }
 
+// Quita una fila de la cola SOLO si sigue siendo la misma que se acaba de
+// subir. Mientras una subida está en el aire pueden llegar respuestas nuevas de
+// la misma tarjeta o pregunta, que sobrescriben la fila encolada con un
+// contador más alto: borrarla por clave dejaría esa respuesta sin subir y sin
+// rastro. Si cambió, se deja para la siguiente vuelta.
+export function sinFilaSiIgual(cola, tabla, claveFila, fila) {
+  const guardada = tabla === "rachas" ? cola.rachas : (cola[tabla] || {})[claveFila];
+  if (guardada === undefined || guardada === null) return cola;
+  if (JSON.stringify(guardada) !== JSON.stringify(fila)) return cola;
+  return sinFila(cola, tabla, claveFila);
+}
+
+// Por qué se encoló algo, en una frase que se pueda leer en un iPad sin
+// consola. Es lo único que permite distinguir "el servidor no contestó" de "la
+// conexión se cortó" de "no hay red" sin tener que adivinar.
+export function motivoDeCola(error) {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return "el aparato dice que no hay conexión";
+  const mensaje = (error && (error.message || error.msg)) || "";
+  if (/tardando|timeout/i.test(mensaje)) return "el servidor no contestó a tiempo";
+  if (/load failed|failed to fetch|network|fetch failed/i.test(mensaje)) return "la conexión se cortó a mitad";
+  return mensaje ? mensaje.slice(0, 80) : "motivo desconocido";
+}
+
 export const CONFLICTO = {
   fallos: "name,pregunta_id",
   preguntas_progreso: "name,pregunta_id",

@@ -3,7 +3,7 @@ import { flushSync } from "react-dom";
 import { Activity, ArrowDownUp, Award, Baby, BookOpen, Bookmark, Brain, Check, ChevronDown, ChevronLeft, ChevronRight, Clock, CloudOff, Compass, Copy, Crown, Eye, FileText, Flag, Flame, Folder, FolderOpen, Gem, Heart, Layers, Lightbulb, ListChecks, Loader2, LogOut, Medal, MessageCircle, Microscope, MoreHorizontal, FolderPlus, Palette, Pencil, Percent, Plus, Puzzle, RotateCw, Search, Settings, Sparkles, Star, Stethoscope, Tag, Sword, Swords, Target, Trash2, Trophy, User, Users, X, Zap } from "lucide-react";
 import { supabase } from "./supabaseClient";
 import { leerPreguntasCache, guardarPreguntasCache, borrarPreguntasCache } from "./cachePreguntas";
-import { colaVacia, esFalloDeRed, leerCola, escribirCola, contarCola, conFila, sinFila, filasPendientes, CONFLICTO } from "./colaPendientes";
+import { colaVacia, esFalloDeRed, motivoDeCola, leerCola, escribirCola, contarCola, conFila, sinFila, sinFilaSiIgual, filasPendientes, CONFLICTO } from "./colaPendientes";
 import {
   esExamen, cursosDelDesplegable, TEMA_PLACEHOLDER, temasDisponibles, filtrarPreguntas, indicePorId, aplicarFiltroPedido,
   estadisticasFlashcards, agruparEstadisticas, DIAS_MADURA,
@@ -589,6 +589,9 @@ export default function AcademiaPIR() {
   const [enLinea, setEnLinea] = useState(0);
   // Lo respondido sin cobertura, esperando a que vuelva la red.
   const [pendientes, setPendientes] = useState(colaVacia);
+  // Por qué se encoló lo último, y la forma de reintentar ya desde la cabecera.
+  const [motivoCola, setMotivoCola] = useState(null);
+  const reintentarColaRef = useRef(null);
   // Lo que "Dónde fallas" le pide a Autoevaluaciones al pulsar "Practicar".
   const [filtroPedido, setFiltroPedido] = useState(null);
 
@@ -737,28 +740,69 @@ export default function AcademiaPIR() {
       return [...filas.filter((f) => !claves.has(f[campo])), ...pend];
     };
 
+    // Una sola subida a la vez: con el reintento periódico, el aviso de
+    // "vuelve la red" y el de "vuelves a la app" podían solaparse.
+    let sincronizando = false;
+    // El reintento periódico no entra hasta que acabe la carga inicial: una subida
+    // que aplicara filas al estado antes de que llegue la carga las vería pisadas.
+    let cargaLista = false;
     const sincronizar = async () => {
-      let cola = leerCola(user.name);
-      if (contarCola(cola) === 0) return;
-      for (const { tabla, claveFila, fila } of filasPendientes(cola)) {
-        let subida = true;
-        try {
-          const { data, error } = await supabase.from(tabla).upsert(fila, { onConflict: CONFLICTO[tabla] }).select();
-          if (error) throw error;
-          if (activo && data && data[0]) aplicarFilaServidor(tabla, data[0]);
-        } catch (err) {
-          // Sigue sin red: lo que quede espera al próximo intento.
-          if (esFalloDeRed(err)) { subida = false; }
-          // El servidor la rechaza (permisos, datos): insistir no va a
-          // arreglarlo y dejarla ahí bloquearía la cola para siempre.
-          else console.error("No se pudo subir un pendiente de " + tabla + ":", err);
+      if (sincronizando) return;
+      sincronizando = true;
+      try {
+        const cola = leerCola(user.name);
+        if (contarCola(cola) === 0) return;
+        for (const { tabla, claveFila, fila } of filasPendientes(cola)) {
+          let subida = true;
+          try {
+            // Con plazo: una petición que no contesta no falla, y sin él
+            // `sincronizando` se quedaría en true para siempre.
+            // Los repasos son append-only y solo tienen política de insertar:
+            // `ignoreDuplicates` (ON CONFLICT DO NOTHING) vale con eso, mientras
+            // que el upsert normal exige política de actualizar y daba 403 cuando
+            // la fila YA estaba en el servidor (la subida original llegó pero la
+            // respuesta no), que es justo el caso de reintentar.
+            const opciones = tabla === "flashcards_repasos"
+              ? { onConflict: CONFLICTO[tabla], ignoreDuplicates: true }
+              : { onConflict: CONFLICTO[tabla] };
+            const { data, error } = await conTiempoLimite(
+              Promise.resolve(supabase.from(tabla).upsert(fila, opciones).select()),
+              ESPERA_MAX_ESCRITURA_MS, "El servidor está tardando demasiado"
+            );
+            if (error) throw error;
+            if (activo && data && data[0]) aplicarFilaServidor(tabla, data[0]);
+          } catch (err) {
+            // Sigue sin red: lo que quede espera al próximo intento.
+            if (esFalloDeRed(err)) { subida = false; if (activo) setMotivoCola({ texto: motivoDeCola(err), en: Date.now() }); }
+            // El servidor la rechaza (permisos, datos): insistir no va a
+            // arreglarlo y dejarla ahí bloquearía la cola para siempre.
+            else {
+              console.error("No se pudo subir un pendiente de " + tabla + ":", err);
+              // Se descarta (insistir no lo arregla), pero que se SEPA: desde un
+              // iPad la consola no se ve, y si no el cartel desaparece como si
+              // se hubiera guardado.
+              if (activo) setAviso({ texto: mensajeDeEscritura(err, "Subir lo pendiente"), red: false });
+            }
+          }
+          if (!subida) break;
+          // Se relee la cola de verdad en cada paso y solo se quita lo que se
+          // subió: mientras se esperaba la respuesta pueden haberse encolado
+          // respuestas nuevas, y escribir encima la copia de al empezar las
+          // perdería sin rastro.
+          const siguiente = sinFilaSiIgual(leerCola(user.name), tabla, claveFila, fila);
+          escribirCola(user.name, siguiente);
+          if (activo) setPendientes(siguiente);
         }
-        if (!subida) break;
-        cola = sinFila(cola, tabla, claveFila);
-        escribirCola(user.name, cola);
+        if (activo) {
+          const resto = leerCola(user.name);
+          setPendientes(resto);
+          if (contarCola(resto) === 0) setMotivoCola(null);
+        }
+      } finally {
+        sincronizando = false;
       }
-      if (activo) setPendientes(cola);
     };
+    reintentarColaRef.current = sincronizar;
 
     (async () => {
       // Igual que arriba: las cuatro son independientes entre sí.
@@ -796,11 +840,27 @@ export default function AcademiaPIR() {
       // Se sincroniza aquí y no en su propio efecto para que no compita con
       // la carga de arriba: subir primero y que luego la carga pisara el
       // resultado con lo que el servidor tenía antes sería una carrera.
+      cargaLista = true;
       await sincronizar();
     })();
 
+    // Antes solo se reintentaba al cargar y al volver la red, así que una
+    // subida que falló UNA vez (un corte de un segundo) dejaba el cartel de
+    // "sin guardar" puesto hasta recargar la app, aunque la conexión llevara
+    // minutos bien. Ahora se reintenta sola cada 15 s mientras haya algo, y al
+    // volver a la app.
+    const reintento = setInterval(() => {
+      if (cargaLista && document.visibilityState === "visible" && contarCola(leerCola(user.name)) > 0) sincronizar();
+    }, 15000);
+    const alVolverALaApp = () => { if (cargaLista && document.visibilityState === "visible") sincronizar(); };
+    document.addEventListener("visibilitychange", alVolverALaApp);
     window.addEventListener("online", sincronizar);
-    return () => { activo = false; window.removeEventListener("online", sincronizar); };
+    return () => {
+      activo = false;
+      clearInterval(reintento);
+      document.removeEventListener("visibilitychange", alVolverALaApp);
+      window.removeEventListener("online", sincronizar);
+    };
   }, [user && user.name]);
 
   const unirseAlDueloEnEspera = () => {
@@ -1250,7 +1310,7 @@ export default function AcademiaPIR() {
       if (!esFalloDeRed(err)) { console.error("No se pudo guardar la racha:", err); return; }
       const fila = { ...(actual || {}), name: user.name, racha_actual: nuevoVivo, racha_record: nuevoRecord };
       setRachas((prev) => [...prev.filter((r) => r.name !== user.name), fila]);
-      encolar("rachas", "rachas", fila);
+      encolar("rachas", "rachas", fila, err);
     }
   };
 
@@ -1326,7 +1386,7 @@ export default function AcademiaPIR() {
       // único que llegue.
       const fila = { ...(actual || {}), ...payload };
       setRachas((prev) => [...prev.filter((r) => r.name !== user.name), fila]);
-      encolar("rachas", "rachas", fila);
+      encolar("rachas", "rachas", fila, err);
     }
   };
 
@@ -1347,12 +1407,14 @@ export default function AcademiaPIR() {
     }
   };
 
-  const encolar = (tabla, claveFila, fila) => {
-    setPendientes((prev) => {
-      const siguiente = conFila(prev, tabla, claveFila, fila);
-      escribirCola(user.name, siguiente);
-      return siguiente;
-    });
+  const encolar = (tabla, claveFila, fila, error) => {
+    setMotivoCola({ texto: motivoDeCola(error), en: Date.now() });
+    // Se lee y se escribe en el almacén EN EL ACTO y no dentro del actualizador
+    // de `setPendientes`, que React ejecuta más tarde: `sincronizar` relee el
+    // almacén como la verdad y se cruzaba con él.
+    const siguiente = conFila(leerCola(user.name), tabla, claveFila, fila);
+    escribirCola(user.name, siguiente);
+    setPendientes(siguiente);
   };
 
   const aplicarFilaServidor = (tabla, fila) => {
@@ -1375,7 +1437,7 @@ export default function AcademiaPIR() {
       if (!esFalloDeRed(err)) { console.error("No se pudo guardar el fallo:", err); return; }
       // Sin red: la app sigue contando bien y la fila se sube al reconectar.
       setFallos((prev) => [...prev.filter((f) => f.pregunta_id !== pregunta.id), fila]);
-      encolar("fallos", pregunta.id, fila);
+      encolar("fallos", pregunta.id, fila, err);
     }
   };
 
@@ -1392,7 +1454,7 @@ export default function AcademiaPIR() {
     } catch (err) {
       if (!esFalloDeRed(err)) { console.error("No se pudo guardar el progreso de la pregunta:", err); return; }
       setPreguntasProgreso((prev) => [...prev.filter((p) => p.pregunta_id !== pregunta.id), fila]);
-      encolar("preguntas_progreso", pregunta.id, fila);
+      encolar("preguntas_progreso", pregunta.id, fila, err);
     }
   };
 
@@ -1497,11 +1559,11 @@ export default function AcademiaPIR() {
       "El servidor está tardando demasiado"
     ).then(({ error }) => {
       if (!error) return;
-      if (esFalloDeRed(error)) encolar("flashcards_repasos", anotacion.id, anotacion);
+      if (esFalloDeRed(error)) encolar("flashcards_repasos", anotacion.id, anotacion, error);
       // Si la tabla aún no existe, no se encola: reintentarlo fallaría igual.
       else console.error("No se pudo anotar el repaso:", error.message);
     }).catch((err) => {
-      if (esFalloDeRed(err)) encolar("flashcards_repasos", anotacion.id, anotacion);
+      if (esFalloDeRed(err)) encolar("flashcards_repasos", anotacion.id, anotacion, err);
       else console.error("No se pudo anotar el repaso:", err);
     });
 
@@ -1526,7 +1588,7 @@ export default function AcademiaPIR() {
         setAviso({ texto: mensajeDeEscritura(err, "Guardar el repaso de la tarjeta"), red: false });
         return;
       }
-      encolar("flashcards_progreso", flashcardId, fila);
+      encolar("flashcards_progreso", flashcardId, fila, err);
     }
   };
 
@@ -1852,7 +1914,7 @@ export default function AcademiaPIR() {
           user={user} onLogout={handleLogout} miRacha={rachas.find((r) => r.name === user.name)} onAjustes={() => setMostrarAjustes(true)}
           questions={questions} onAddQuestion={addQuestion} onUpdateQuestion={updateQuestion} onDeleteQuestion={deleteQuestion}
           favoritos={favoritos} onToggleFavorito={toggleFavorito} rachas={rachas} onGirarRuleta={girarRuleta}
-          enLinea={enLinea} preguntasProgreso={preguntasProgreso} pendientes={contarCola(pendientes)}
+          enLinea={enLinea} preguntasProgreso={preguntasProgreso} pendientes={contarCola(pendientes)} motivoCola={motivoCola} onReintentarCola={() => reintentarColaRef.current && reintentarColaRef.current()}
         />
         <Nav section={section} setSection={irASeccion} alerta={!!dueloEsperando} />
         </div>
@@ -2527,7 +2589,7 @@ const FRASES_MOTIVADORAS = [
 function Header({
   user, onLogout, miRacha, onAjustes,
   questions, onAddQuestion, onUpdateQuestion, onDeleteQuestion, favoritos, onToggleFavorito,
-  rachas, onGirarRuleta, enLinea, preguntasProgreso, pendientes,
+  rachas, onGirarRuleta, enLinea, preguntasProgreso, pendientes, motivoCola, onReintentarCola,
 }) {
   const [mostrarLogros, setMostrarLogros] = useState(false);
   const [mostrarRanking, setMostrarRanking] = useState(false);
@@ -2573,17 +2635,22 @@ function Header({
           {(miRacha && miRacha.total_respondidas) || 0}
         </span>
         {pendientes > 0 && (
-          <span
-            title="Respondidas sin conexión. Se subirán solas en cuanto vuelva la red."
+          // Un botón y no un rótulo: tocarlo reintenta ya, y el título dice POR
+          // QUÉ se quedó sin subir (antes solo decía "sin conexión", que es lo
+          // que no se podía comprobar desde un iPad).
+          <button
+            type="button"
+            onClick={onReintentarCola}
+            title={`${pendientes} sin subir${motivoCola ? ` — ${motivoCola.texto}` : ""}. Se reintenta solo cada 15 s; toca para reintentar ahora.`}
             style={{
               display: "flex", alignItems: "center", gap: 5, marginLeft: 6,
               padding: "3px 9px", borderRadius: 999, border: `1px solid ${AVISO}`,
-              fontSize: 12, color: AVISO, fontWeight: 600,
+              fontSize: 12, color: AVISO, fontWeight: 600, background: "none", cursor: "pointer", fontFamily: "inherit",
             }}
           >
             <CloudOff size={12} />
             {pendientes} sin guardar
-          </span>
+          </button>
         )}
       </div>
       <div className="cabecera-iconos" style={styles.capsulaIconos}>
