@@ -5203,7 +5203,6 @@ function Logros({ user, miRacha, compact }) {
   );
 }
 
-const TAM_SESION_FLASHCARDS = 20;
 
 // Las etiquetas se escriben como texto libre separado por comas y se guardan
 // en flashcards.etiquetas (text[]): se recortan, se quitan las vacías y se
@@ -6055,7 +6054,10 @@ function Flashcards({ user, flashcards, progreso, repasos, fechaObjetivo, onRepa
   const [dorsoDe, setDorsoDe] = useState(-1);
   const [resumen, setResumen] = useState(null);
   const [enviando, setEnviando] = useState(false);
-  const [numTarjetas, setNumTarjetas] = useState(TAM_SESION_FLASHCARDS);
+  // `null` = "sin tocar": la cantidad es la de todas las tarjetas del ámbito
+  // (el mazo abierto y las etiquetas activas), que es lo que uno quiere casi
+  // siempre. Un número es lo que el usuario ha escrito a propósito.
+  const [numTarjetas, setNumTarjetas] = useState(null);
   const [verTarjetas, setVerTarjetas] = useState(false);
   const [editandoCarta, setEditandoCarta] = useState(null); // { frontal, posterior } o null
   const [busquedaTarjetas, setBusquedaTarjetas] = useState("");
@@ -6079,13 +6081,21 @@ function Flashcards({ user, flashcards, progreso, repasos, fechaObjetivo, onRepa
     [flashcardsFiltradas, progresoPorId, hoy]
   );
 
+  // Al cambiar de mazo o de etiquetas, la cantidad vuelve a ser "todas": un 12
+  // escrito para otro mazo no tiene por qué valer para este.
+  useEffect(() => {
+    setNumTarjetas(null);
+  }, [mazoActivo, etiquetasActivas]);
+
+  const cantidadPedida = numTarjetas === null ? cola.length : numTarjetas;
+
   const empezar = () => {
     // Se vuelve a pedir la cola en vez de usar la del `useMemo`: el desempate
     // entre tarjetas del mismo día es aleatorio, y el memo solo se recalcula
     // si cambian sus dependencias. Sin esto, empezar dos veces seguidas sin
     // haber contestado nada daría exactamente el mismo orden.
     const lista = colaDeRepaso(flashcardsFiltradas, progresoPorId, hoy);
-    const cantidad = Math.max(1, Math.min(numTarjetas || 1, lista.length));
+    const cantidad = Math.max(1, Math.min((numTarjetas === null ? lista.length : numTarjetas) || 1, lista.length));
     // El corte decide QUIÉNES entran (por `ultima_revision`, así que la rueda
     // da la vuelta entera antes de repetir ninguna) y `barajarEnBloques`
     // decide EN QUÉ ORDEN salen: sin eso, las que están al mismo nivel salían
@@ -6643,12 +6653,12 @@ function Flashcards({ user, flashcards, progreso, repasos, fechaObjetivo, onRepa
                 type="number"
                 min={1}
                 max={cola.length}
-                value={numTarjetas}
+                value={cantidadPedida}
                 onChange={(e) => {
                   const v = parseInt(e.target.value, 10);
                   setNumTarjetas(Number.isNaN(v) ? "" : v);
                 }}
-                onBlur={() => setNumTarjetas((v) => Math.max(1, Math.min(v || 1, cola.length)))}
+                onBlur={() => setNumTarjetas((v) => (v === null || v === "" ? null : Math.max(1, Math.min(v, cola.length))))}
                 style={{ ...styles.input, width: 70, textAlign: "center" }}
               />
             </div>
