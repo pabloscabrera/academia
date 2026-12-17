@@ -1,0 +1,21 @@
+{
+  "_nota": "Claves de respuesta corregidas tras la auditoría de fiabilidad (dic. 2026). 'original' es lo que traen los ficheros supabase-pir15/16-preguntas.sql; 'esperada' es lo que debe haber hoy en la base. Ninguna está verificada contra la plantilla oficial del Ministerio (no se tenía): son correcciones por contenido, la mayoría confirmadas por el usuario. Si se corrige otra clave, se apunta aquí y se regenera supabase-comprobar-claves-corregidas.sql.",
+  "claves": [
+    { "curso": "PIR 15", "n": 22,  "original": "B", "esperada": "A", "quien": "usuario (12/12)" },
+    { "curso": "PIR 15", "n": 135, "original": "D", "esperada": "C", "quien": "auditoría; confirmada por la explicación de CEDE" },
+    { "curso": "PIR 16", "n": 1,   "original": "C", "esperada": "B", "quien": "auditoría, certeza alta" },
+    { "curso": "PIR 16", "n": 2,   "original": "D", "esperada": "C", "quien": "auditoría, certeza alta" },
+    { "curso": "PIR 16", "n": 28,  "original": "A", "esperada": "D", "quien": "usuario" },
+    { "curso": "PIR 16", "n": 29,  "original": "D", "esperada": "A", "quien": "usuario (17/12, desde la app)" },
+    { "curso": "PIR 16", "n": 30,  "original": "C", "esperada": "D", "quien": "usuario" },
+    { "curso": "PIR 16", "n": 31,  "original": "A", "esperada": "C", "quien": "usuario" },
+    { "curso": "PIR 16", "n": 32,  "original": "C", "esperada": "A", "quien": "auditoría, certeza alta" },
+    { "curso": "PIR 16", "n": 34,  "original": "C", "esperada": "A", "quien": "usuario" },
+    { "curso": "PIR 16", "n": 49,  "original": "B", "esperada": "D", "quien": "usuario (\"cambia todo\")" },
+    { "curso": "PIR 16", "n": 101, "original": "D", "esperada": "A", "quien": "auditoría, certeza alta" },
+    { "curso": "PIR 16", "n": 109, "original": "B", "esperada": "D", "quien": "usuario (\"cambia todo\")" },
+    { "curso": "PIR 16", "n": 114, "original": "C", "esperada": "A", "quien": "usuario (17/12, desde la app)" },
+    { "curso": "PIR 16", "n": 204, "original": "C", "esperada": "D", "quien": "usuario (\"cambia todo\")" },
+    { "curso": "PIR 16", "n": 218, "original": "B", "esperada": "D", "quien": "auditoría, certeza alta" }
+  ]
+}
